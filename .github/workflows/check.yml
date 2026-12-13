@@ -1,0 +1,23 @@
+name: Checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t roblox-scout .
+      - name: Check image and writable persistent storage
+        run: docker run --rm roblox-scout python -c "import bot, os; from pathlib import Path; s=bot.Store(Path(os.environ['DATA_DIR'])/'smoke.db'); s.set('check', True); assert s.get('check') is True; print('storage OK')"

@@ -1,0 +1,194 @@
+import io
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from bot import ApiError, Bot, DEFAULT_FILTERS, Store, Telegram, card, extract_games, matches, request_json
+
+
+NOW = 1_800_000_000
+
+
+def game(uid=1, **fields):
+    result = dict(id=uid, rootPlaceId=uid * 10, name="Forest horror", description="Play together",
+                  playing=200, rating=85, votes=100, created="2027-01-01T00:00:00Z", tags=["horror"])
+    result.update(fields)
+    return result
+
+
+def filters(**values):
+    return dict(DEFAULT_FILTERS, mode="mixed", **values)
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.messages = []
+
+    def send(self, chat, text, keyboard=None):
+        self.messages.append((chat, text, keyboard))
+
+    def call(self, method, **params):
+        return True
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "scout.db"
+        self.store = Store(self.path)
+
+    def tearDown(self):
+        self.store.db.close()
+        self.tmp.cleanup()
+
+    def test_sent_and_settings_survive_reopen(self):
+        self.store.record([game()], NOW)
+        self.store.set("filters", filters(theme="horror"))
+        self.store.mark_sent(1)
+        self.store.db.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.get("filters")["theme"], "horror")
+        self.assertEqual(self.store.candidates(filters(), NOW), [])
+        self.store.reset_sent()
+        self.assertEqual(len(self.store.candidates(filters(), NOW)), 1)
+
+    def test_growth_requires_history_then_uses_measured_interval(self):
+        growth = dict(filters(), mode="growth")
+        self.store.record([game(playing=100)], NOW - 3600)
+        self.assertEqual(self.store.candidates(growth, NOW - 3600), [])
+        self.store.record([game(playing=160)], NOW)
+        row = self.store.candidates(growth, NOW)[0]
+        self.assertEqual(row["growth"], 60)
+        self.assertEqual(row["growth_hours"], 1)
+
+    def test_stale_data_and_zero_baseline_do_not_make_growth(self):
+        self.store.record([game(playing=0)], NOW - 3600)
+        self.store.record([game(playing=200)], NOW)
+        self.assertEqual(self.store.candidates(dict(filters(), mode="growth"), NOW), [])
+        self.assertEqual(self.store.candidates(filters(), NOW + 7201), [])
+
+
+class FilterTests(unittest.TestCase):
+    def test_new_mode_excludes_old_and_future_projects(self):
+        from datetime import datetime, timezone
+        f = dict(filters(), mode="new", max_age_days=30)
+        for days, expected in [(10, True), (31, False), (-1, False)]:
+            created = datetime.fromtimestamp(NOW - days * 86400, timezone.utc).isoformat()
+            self.assertEqual(matches(game(created=created), f, NOW), expected)
+
+    def test_low_votes_unknown_rating_and_low_online(self):
+        for fields in [dict(votes=9), dict(rating=None), dict(playing=99)]:
+            self.assertFalse(matches(game(**fields), filters(), NOW))
+        self.assertTrue(matches(game(rating=None, votes=0), filters(min_rating=0), NOW))
+
+    def test_theme_matches_whole_words_or_search_tags(self):
+        self.assertTrue(matches(game(name="Scary forest", tags=[]), filters(theme="horror"), NOW))
+        self.assertFalse(matches(game(name="Horrormania", description="", tags=[]), filters(theme="horror"), NOW))
+        self.assertTrue(matches(game(name="Unrelated title"), filters(theme="horror"), NOW))
+
+    def test_skip_advertisements_and_non_game_search_results(self):
+        data = {"rows": [{"isSponsored": True, "universeId": 1},
+                         {"contentGroupType": "User", "items": [{"universeId": 2}]},
+                         {"contentGroupType": "Games", "items": [{"universeId": 3}]}]}
+        self.assertEqual(list(extract_games(data)), [3])
+
+    def test_card_cannot_inject_telegram_html(self):
+        text = card(game(name="<b>oops</b>", description="a & b"))
+        self.assertIn("&lt;b&gt;oops&lt;/b&gt;", text)
+        self.assertIn("a &amp; b", text)
+        self.assertIn("/games/10", text)
+
+
+class BotTests(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(":memory:")
+        self.tg = FakeTelegram()
+        self.rb = unittest.mock.Mock()
+        self.rb.discover.return_value = ([game()], [])
+        self.bot = Bot(self.tg, self.store, self.rb, owner=42)
+        self.store.set("filters", filters())
+
+    def tearDown(self):
+        self.store.db.close()
+
+    def message(self, text, sender=42, kind="private"):
+        return {"message": {"from": {"id": sender}, "chat": {"id": sender, "type": kind}, "text": text}}
+
+    def test_only_owner_in_private_chat_can_change_settings(self):
+        self.bot.handle(self.message("/pause", sender=99))
+        self.bot.handle(self.message("/pause", kind="group"))
+        self.assertTrue(self.store.get("enabled", True))
+        self.assertEqual(self.tg.messages, [])
+        self.bot.handle(self.message("/pause"))
+        self.assertFalse(self.store.get("enabled"))
+
+    def test_pairing_requires_exact_secret(self):
+        self.bot.owner = None
+        self.bot.handle(self.message("/pair incorrect", sender=99))
+        self.assertIsNone(self.bot.owner)
+        self.bot.handle(self.message("/pair " + self.bot.pair_code))
+        self.assertEqual(self.bot.owner, 42)
+        self.assertEqual(self.store.get("owner"), 42)
+
+    def test_successful_delivery_is_not_repeated(self):
+        with patch.object(self.bot.stop, "wait"):
+            self.bot.scan(42, manual=True)
+            self.bot.scan(42, manual=True)
+        cards = [text for _, text, _ in self.tg.messages if "Открыть в Roblox" in text]
+        self.assertEqual(len(cards), 1)
+
+    def test_failed_delivery_does_not_mark_game_sent(self):
+        def send(chat, text, keyboard=None):
+            if "Открыть в Roblox" in text:
+                raise ApiError("telegram", 429)
+        self.tg.send = send
+        with self.assertRaises(ApiError):
+            self.bot.scan(42, manual=True)
+        self.assertEqual(len(self.store.candidates(filters())), 1)
+
+    def test_changed_theme_discards_old_scan_and_queues_latest_settings(self):
+        def discover(theme):
+            self.bot.busy = True
+            update = {"callback_query": {"id": "cb", "from": {"id": 42}, "data": "theme:anime",
+                       "message": {"chat": {"id": 42, "type": "private"}}}}
+            self.bot.handle(update)
+            return [game()], []
+        self.rb.discover.side_effect = discover
+        self.bot.scan(42, manual=True)
+        self.assertEqual(self.bot.jobs.get_nowait(), 42)
+        self.assertEqual(self.bot.filters()["theme"], "anime")
+        self.assertFalse(any("Открыть в Roblox" in text for _, text, _ in self.tg.messages))
+
+    def test_pause_blocks_auto_but_not_manual_search(self):
+        self.store.set("enabled", False)
+        self.bot.scan(42)
+        self.assertEqual(self.tg.messages, [])
+        with patch.object(self.bot.stop, "wait"):
+            self.bot.scan(42, manual=True)
+        self.assertTrue(any("Открыть в Roblox" in text for _, text, _ in self.tg.messages))
+
+    def test_queue_is_bounded_when_buttons_are_pressed_repeatedly(self):
+        for _ in range(10):
+            self.bot.enqueue(42)
+        self.assertEqual(self.bot.jobs.qsize(), 1)
+
+
+class NetworkTests(unittest.TestCase):
+    def test_api_error_does_not_expose_token_in_url(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("secret token")), patch("time.sleep"):
+            with self.assertRaises(ApiError) as error:
+                request_json("https://api.telegram.org/bot123:SECRET/getMe")
+        self.assertNotIn("SECRET", str(error.exception))
+
+    def test_send_is_not_retried_after_ambiguous_network_failure(self):
+        with patch("urllib.request.urlopen", side_effect=OSError("timeout")) as call:
+            with self.assertRaises(ApiError):
+                Telegram("123:SECRET").send(42, "hello")
+        self.assertEqual(call.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
