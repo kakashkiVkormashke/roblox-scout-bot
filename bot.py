@@ -26,9 +26,10 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("scout")
-BUILD = "scout-popular-new-20261213"
+BUILD = "scout-popular-new-access-20261213"
 FILTER_PROFILE = "popular-new-v1"
 MIN_RATING_VOTES = 50
+INVITED_USERNAMES = {"bertabernes"}
 THEMES = {
     "all": ("Все темы", []),
     "horror": ("Хорроры", ["horror", "scary", "backrooms", "хоррор"]),
@@ -137,10 +138,12 @@ def extract_games(value):
 class Roblox:
     def __init__(self):
         self.session = str(uuid.uuid4())
+        self.request_lock = threading.Lock()
 
     def get(self, host, path, **params):
-        time.sleep(1)
-        return request_json(f"https://{host}{path}?{urllib.parse.urlencode(params)}")
+        with self.request_lock:
+            time.sleep(1)
+            return request_json(f"https://{host}{path}?{urllib.parse.urlencode(params)}")
 
     def discover(self, theme):
         found, warnings, tags = {}, [], {}
@@ -203,6 +206,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS observations(id INTEGER, ts REAL, players INTEGER, PRIMARY KEY(id,ts));
             CREATE INDEX IF NOT EXISTS obs_time ON observations(ts);
             CREATE TABLE IF NOT EXISTS sent(id INTEGER PRIMARY KEY, ts REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS sent_scoped(scope TEXT, id INTEGER, ts REAL NOT NULL, PRIMARY KEY(scope,id));
         """)
 
     def get(self, key, default=None):
@@ -227,11 +231,12 @@ class Store:
             self.db.execute("DELETE FROM games WHERE observed<?", (now - 30 * 86400,))
             self.db.execute("INSERT OR REPLACE INTO settings VALUES('last_scan',?)", (json.dumps(now),))
 
-    def candidates(self, filters, now=None):
+    def candidates(self, filters, now=None, scope=""):
         now = time.time() if now is None else now
         with self.lock:
             rows = self.db.execute("SELECT * FROM games WHERE observed>?", (now - 7200,)).fetchall()
-            sent = {r[0] for r in self.db.execute("SELECT id FROM sent")}
+            sent = ({r[0] for r in self.db.execute("SELECT id FROM sent_scoped WHERE scope=?", (scope,))}
+                    if scope else {r[0] for r in self.db.execute("SELECT id FROM sent")})
             result = []
             for row in rows:
                 game = json.loads(row["data"])
@@ -251,13 +256,45 @@ class Store:
                 result.append(game)
             return sorted(result, key=lambda g: g["score"], reverse=True)
 
-    def mark_sent(self, uid):
+    def mark_sent(self, uid, scope=""):
         with self.lock, self.db:
-            self.db.execute("INSERT OR REPLACE INTO sent VALUES(?,?)", (uid, time.time()))
+            if scope:
+                self.db.execute("INSERT OR REPLACE INTO sent_scoped VALUES(?,?,?)", (scope, uid, time.time()))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO sent VALUES(?,?)", (uid, time.time()))
+
+    def reset_sent(self, scope=""):
+        with self.lock, self.db:
+            if scope:
+                self.db.execute("DELETE FROM sent_scoped WHERE scope=?", (scope,))
+            else:
+                self.db.execute("DELETE FROM sent")
+
+
+class ScopedStore:
+    """Share game statistics, but isolate each invited user's preferences/history."""
+    def __init__(self, base, user_id):
+        self.base = base
+        self.scope = str(user_id)
+
+    def get(self, key, default=None):
+        return self.base.get("user:" + self.scope + ":" + key, default)
+
+    def set(self, key, value):
+        self.base.set("user:" + self.scope + ":" + key, value)
+
+    def record(self, games, now=None):
+        self.base.record(games, now)
+        self.set("last_scan", time.time() if now is None else now)
+
+    def candidates(self, filters, now=None):
+        return self.base.candidates(filters, now, self.scope)
+
+    def mark_sent(self, uid):
+        self.base.mark_sent(uid, self.scope)
 
     def reset_sent(self):
-        with self.lock, self.db:
-            self.db.execute("DELETE FROM sent")
+        self.base.reset_sent(self.scope)
 
 
 DEFAULT_FILTERS = {"theme": "all", "mode": "new", "min_players": 500,
@@ -324,7 +361,7 @@ def button(text, data):
 
 
 class Bot:
-    def __init__(self, telegram, store, roblox, interval=3600, owner=None):
+    def __init__(self, telegram, store, roblox, interval=3600, owner=None, allow_guests=True):
         self.tg, self.store, self.rb = telegram, store, roblox
         self.interval = interval
         self.owner = int(owner) if owner else store.get("owner")
@@ -334,6 +371,10 @@ class Bot:
         self.busy = False
         self.scan_lock = threading.Lock()
         self.theme_draft = None
+        self.allow_guests = allow_guests
+        self.guests = {}
+        self.guest_threads = {}
+        self.workers_running = False
         # Apply the requested new profile to existing installations once, keeping
         # themes, owner, sent history and measured statistics intact. Subsequent
         # restarts must not undo the owner's changes made through commands.
@@ -345,6 +386,37 @@ class Bot:
             store.set("filter_profile", FILTER_PROFILE)
         if owner:
             store.set("owner", self.owner)
+
+    def guest(self, user_id):
+        if user_id not in self.guests:
+            child = Bot(self.tg, ScopedStore(self.store, user_id), self.rb,
+                        self.interval, user_id, allow_guests=False)
+            child.stop = self.stop
+            self.guests[user_id] = child
+        child = self.guests[user_id]
+        if self.workers_running and user_id not in self.guest_threads:
+            thread = threading.Thread(target=child.worker, daemon=True)
+            self.guest_threads[user_id] = thread
+            thread.start()
+        return child
+
+    def route_guest(self, update, sender, chat, text):
+        if not self.allow_guests or sender.get("id") != chat.get("id"):
+            return
+        bindings = self.store.get("access_bindings", {})
+        user_id = sender.get("id")
+        if not isinstance(user_id, int) or user_id <= 0:
+            return
+        username = sender.get("username", "").casefold()
+        if user_id not in bindings.values():
+            # Match the Telegram-supplied username only once, then pin its numeric
+            # ID. Renaming or reassigning the username cannot grant a new account.
+            command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
+            if username not in INVITED_USERNAMES or username in bindings or command != "/start":
+                return
+            bindings[username] = user_id
+            self.store.set("access_bindings", bindings)
+        self.guest(user_id).handle(update)
 
     def filters(self):
         return dict(DEFAULT_FILTERS, **self.store.get("filters", {}))
@@ -477,6 +549,7 @@ class Bot:
                 self.tg.send(chat["id"], "Отправь /pair и код из консоли запуска, чтобы привязать личного бота.")
             return
         if sender.get("id") != self.owner or chat.get("id") != self.owner:
+            self.route_guest(update, sender, chat, text)
             return
         if callback:
             self.tg.call("answerCallbackQuery", callback_query_id=callback["id"])
@@ -567,7 +640,10 @@ class Bot:
         else:
             print("Личный бот привязан. /menu — настройки в Telegram.", flush=True)
         thread = threading.Thread(target=self.worker, daemon=True)
+        self.workers_running = True
         thread.start()
+        for user_id in set(self.store.get("access_bindings", {}).values()):
+            self.guest(user_id)
         offset = self.store.get("offset", 0)
         try:
             while not self.stop.is_set():
@@ -590,6 +666,8 @@ class Bot:
         finally:
             self.stop.set()
             thread.join(timeout=3)
+            for guest_thread in self.guest_threads.values():
+                guest_thread.join(timeout=1)
 
 
 def load_env():

@@ -167,6 +167,51 @@ class BotTests(unittest.TestCase):
         restarted = Bot(self.tg, self.store, self.rb, owner=42)
         self.assertEqual(restarted.filters()["min_players"], 750)
 
+    def invited_message(self, user_id=84, username="bertabernes", text="/start"):
+        update = self.message(text, user_id)
+        update["message"]["from"]["username"] = username
+        return update
+
+    def test_invite_pins_id_survives_rename_and_rejects_reassigned_username(self):
+        self.bot.handle(self.invited_message())
+        self.assertIn(84, self.bot.guests)
+        self.assertEqual(self.store.get("access_bindings"), {"bertabernes": 84})
+        self.tg.messages.clear()
+        self.bot.handle(self.invited_message(99))
+        self.assertEqual(self.tg.messages, [])
+        self.bot.handle(self.invited_message(84, "new_username", "/pause"))
+        self.assertFalse(self.bot.guests[84].store.get("enabled"))
+        restored = Bot(self.tg, self.store, self.rb, owner=42)
+        restored.handle(self.invited_message(84, "new_username", "/menu"))
+        self.assertIn(84, restored.guests)
+        self.assertFalse(restored.guests[84].store.get("enabled"))
+
+    def test_invited_preferences_pause_and_history_are_isolated(self):
+        self.bot.handle(self.invited_message())
+        guest = self.bot.guests[84]
+        guest.store.set("filters", filters(theme=["anime", "racing"]))
+        self.assertEqual(self.bot.filters()["theme"], "all")
+        self.bot.handle(self.invited_message(text="/pause"))
+        self.assertTrue(self.store.get("enabled", True))
+        self.store.record([game()])
+        self.store.mark_sent(1)
+        self.assertEqual(len(guest.store.candidates(filters())), 1)
+        guest.store.mark_sent(1)
+        self.assertEqual(guest.store.candidates(filters()), [])
+        guest.store.reset_sent()
+        self.assertEqual(self.store.candidates(filters()), [])
+        self.assertEqual(len(guest.store.candidates(filters())), 1)
+        guest.store.record([game()])
+        self.assertIsNotNone(guest.store.get("last_scan"))
+
+    def test_invite_is_only_accepted_from_private_start(self):
+        self.bot.handle(self.invited_message(text="/find"))
+        self.assertEqual(self.bot.guests, {})
+        update = self.invited_message()
+        update["message"]["chat"]["type"] = "group"
+        self.bot.handle(update)
+        self.assertEqual(self.bot.guests, {})
+
     def test_only_owner_in_private_chat_can_change_settings(self):
         self.bot.handle(self.message("/pause", sender=99))
         self.bot.handle(self.message("/pause", kind="group"))
