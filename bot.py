@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import logging
 import math
@@ -12,6 +13,8 @@ import queue
 import re
 import secrets
 import signal
+import socket
+import ssl
 import sqlite3
 import threading
 import time
@@ -23,6 +26,7 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("scout")
+BUILD = "scout-multitheme-20261213"
 THEMES = {
     "all": ("Все темы", []),
     "horror": ("Хорроры", ["horror", "scary", "backrooms", "хоррор"]),
@@ -37,11 +41,40 @@ THEMES = {
 SORTS = ("top-trending", "up-and-coming", "top-playing-now", "fun-with-friends")
 
 
+def selected_themes(value):
+    """Accept saved single-theme settings as well as a new multiple selection."""
+    values = [value] if isinstance(value, str) else value
+    if not values or "all" in values:
+        return ["all"]
+    return [key for key in THEMES if key in values] or ["all"]
+
+
+def theme_label(value):
+    return ", ".join(THEMES[key][0] for key in selected_themes(value))
+
+
 class ApiError(Exception):
-    def __init__(self, service, status=0, retry_after=0):
-        super().__init__(f"{service}: HTTP {status}" if status else f"{service}: ошибка соединения/ответа")
+    def __init__(self, service, status=0, retry_after=0, detail="ошибка соединения/ответа"):
+        super().__init__(f"{service}: HTTP {status}" if status else f"{service}: {detail}")
+        self.service = service
         self.status = status
         self.retry_after = retry_after
+
+
+def network_detail(error):
+    """Classify failures without printing URLs, credentials or response bodies."""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "истекло время ожидания"
+    if isinstance(reason, socket.gaierror):
+        return "ошибка DNS"
+    if isinstance(reason, ssl.SSLError):
+        return "ошибка TLS/сертификата"
+    if isinstance(reason, ValueError):
+        return "сервер вернул некорректный JSON"
+    if isinstance(reason, (http.client.HTTPException, ConnectionError)):
+        return "соединение прервано"
+    return "сетевая ошибка (" + type(reason).__name__ + ")"
 
 
 def request_json(url, payload=None, timeout=25, attempts=3):
@@ -67,12 +100,13 @@ def request_json(url, payload=None, timeout=25, attempts=3):
                 pass
             if error.code == 429 or error.code >= 500:
                 if attempt < attempts - 1:
-                    time.sleep(min(max(retry, 2 ** attempt), 30))
+                    delay = (5 * 2 ** attempt) if error.code == 429 else 2 ** attempt
+                    time.sleep(min(max(retry, delay), 60))
                     continue
             raise ApiError(service, error.code, retry) from None
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException) as error:
             if attempt == attempts - 1:
-                raise ApiError(service) from None
+                raise ApiError(service, detail=network_detail(error)) from None
             time.sleep(2 ** attempt)
 
 
@@ -103,7 +137,7 @@ class Roblox:
         self.session = str(uuid.uuid4())
 
     def get(self, host, path, **params):
-        time.sleep(0.3)
+        time.sleep(1)
         return request_json(f"https://{host}{path}?{urllib.parse.urlencode(params)}")
 
     def discover(self, theme):
@@ -118,7 +152,8 @@ class Roblox:
                 found.update(games)
             except ApiError as error:
                 warnings.append(str(error))
-        search_themes = [theme] if theme != "all" else ["horror", "anime", "simulator", "tycoon", "survival", "obby", "rpg", "racing"]
+        chosen = selected_themes(theme)
+        search_themes = chosen if chosen != ["all"] else [key for key in THEMES if key != "all"]
         for key in search_themes:
             term = THEMES[key][1][0]
             try:
@@ -232,9 +267,13 @@ def matches(game, filters, now):
         return False
     if filters["min_rating"] and (game.get("rating") is None or game["rating"] < filters["min_rating"] or game.get("votes", 0) < 10):
         return False
-    theme = filters["theme"]
+    themes = selected_themes(filters["theme"])
     haystack = " ".join(str(game.get(k, "")) for k in ("name", "description", "genre", "genre_l1", "genre_l2")).casefold()
-    if theme != "all" and theme not in game.get("tags", []) and not any(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", haystack) for word in THEMES[theme][1]):
+    if themes != ["all"] and not any(
+        theme in game.get("tags", []) or any(
+            re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", haystack)
+            for word in THEMES[theme][1]) for theme in themes
+    ):
         return False
     if filters["mode"] == "new":
         try:
@@ -292,6 +331,7 @@ class Bot:
         self.stop = threading.Event()
         self.busy = False
         self.scan_lock = threading.Lock()
+        self.theme_draft = None
         if owner:
             store.set("owner", self.owner)
 
@@ -302,7 +342,7 @@ class Bot:
         f = self.filters()
         mode = {"new": "Новинки", "growth": "Быстро растут", "mixed": "Подборка"}[f["mode"]]
         enabled = self.store.get("enabled", True)
-        self.tg.send(chat, f'<b>Roblox Scout</b>\nТема: {THEMES[f["theme"]][0]}\n'
+        self.tg.send(chat, f'<b>Roblox Scout</b>\nТемы: {theme_label(f["theme"])}\n'
                      f'Режим: {mode}\nОт {f["min_players"]} игроков, рейтинг от {f["min_rating"]}%\n'
                      f'Автопоиск: {"включён" if enabled else "пауза"}, каждые {self.interval // 60} мин.\n'
                      'Новинки — по дате создания проекта, подборка — все подходящие игры.\n'
@@ -311,6 +351,24 @@ class Bot:
                          [button("🆕 Новинки", "mode:new"), button("📈 Растут", "mode:growth")],
                          [button("🎲 Подборка", "mode:mixed"), button("⏸ Пауза" if enabled else "▶ Включить", "toggle")],
                      ])
+
+    def themes_menu(self, chat, message_id=None):
+        chosen = self.theme_draft
+        if chosen is None:
+            chosen = selected_themes(self.filters()["theme"])
+            self.theme_draft = chosen.copy()
+        keys = list(THEMES)
+        keyboard = [[button(("✅ " if key in chosen else "⬜ ") + THEMES[key][0], "theme:" + key)
+                     for key in keys[i:i+2]] for i in range(0, len(keys), 2)]
+        keyboard.append([button("✔ Применить", "themes:apply"), button("Отмена", "themes:cancel")])
+        text = ("<b>Выбери одну или несколько тематик</b>\n"
+                "Подойдут игры хотя бы из одной выбранной темы. «Все темы» снимает отдельные отметки.\n"
+                "Выбрано: " + (theme_label(chosen) if chosen else "ничего") + "\nНажми «Применить».")
+        if message_id is not None:
+            self.tg.call("editMessageText", chat_id=chat, message_id=message_id, text=text,
+                         parse_mode="HTML", reply_markup={"inline_keyboard": keyboard})
+        else:
+            self.tg.send(chat, text, keyboard)
 
     def enqueue(self, chat):
         with self.scan_lock:
@@ -322,13 +380,18 @@ class Bot:
 
     def scan(self, chat, manual=False):
         filters = self.filters()
-        games, warnings = self.rb.discover(filters["theme"])
-        self.store.record(games)
+        # Reuse fresh unsent results on manual retry, especially after a Telegram
+        # delivery failure. Automatic scans still refresh public statistics.
+        cached = self.store.candidates(filters) if manual else []
+        warnings = []
+        if not cached:
+            games, warnings = self.rb.discover(filters["theme"])
+            self.store.record(games)
         if self.stop.is_set() or filters != self.filters():
             return
         candidates = self.store.candidates(filters)[:5 if manual else 3]
         if warnings:
-            LOG.warning("Часть источников недоступна (%s)", len(warnings))
+            LOG.warning("Часть источников недоступна (%s): %s", len(warnings), "; ".join(sorted(set(warnings))))
         if not manual and not self.store.get("enabled", True):
             return
         if candidates:
@@ -366,7 +429,11 @@ class Bot:
                 LOG.warning("Поиск не завершён: %s", error)
                 if manual:
                     try:
-                        self.tg.send(chat, "Источник временно недоступен. Попробуй позже; подробности в /status.")
+                        if error.service == "api.telegram.org":
+                            text = "Не удалось отправить подборку через Telegram. Игры могли быть найдены, но доставка прервалась. Попробуй /find; подробности в /status."
+                        else:
+                            text = "Поиск Roblox временно недоступен. Попробуй позже; подробности в /status."
+                        self.tg.send(chat, text)
                     except ApiError:
                         pass
             except Exception as error:
@@ -412,13 +479,35 @@ class Bot:
         elif action == "find":
             self.enqueue(chat_id)
         elif action in ("themes", "theme"):
-            keys = list(THEMES)
-            self.tg.send(chat_id, "Выбери тематику:", [[button(THEMES[k][0], "theme:" + k) for k in keys[i:i+2]] for i in range(0, len(keys), 2)])
+            self.theme_draft = selected_themes(f["theme"])
+            self.themes_menu(chat_id)
         elif action.startswith("theme:") and action[6:] in THEMES:
-            f["theme"] = action[6:]
+            chosen = set(self.theme_draft if self.theme_draft is not None else selected_themes(f["theme"]))
+            key = action[6:]
+            if key == "all":
+                if chosen == {"all"}:
+                    return
+                chosen = {"all"}
+            else:
+                chosen.discard("all")
+                if key in chosen:
+                    chosen.remove(key)
+                else:
+                    chosen.add(key)
+            self.theme_draft = [key for key in THEMES if key in chosen]
+            self.themes_menu(chat_id, msg.get("message_id"))
+        elif action == "themes:apply":
+            if not self.theme_draft:
+                self.tg.send(chat_id, "Сначала отметь хотя бы одну тему или «Все темы».")
+                return
+            f["theme"] = self.theme_draft.copy()
             self.store.set("filters", f)
+            self.theme_draft = None
             self.menu(chat_id)
             self.enqueue(chat_id)
+        elif action == "themes:cancel":
+            self.theme_draft = None
+            self.menu(chat_id)
         elif action.startswith("mode:") and action[5:] in ("new", "growth", "mixed"):
             f["mode"] = action[5:]
             self.store.set("filters", f)
@@ -449,7 +538,7 @@ class Bot:
             last = self.store.get("last_scan")
             date = datetime.fromtimestamp(last, timezone.utc).strftime("%d.%m %H:%M UTC") if last else "ещё не было"
             error = self.store.get("last_error") or "нет"
-            self.tg.send(chat_id, f'Последний сбор: {date}\nПоиск: {"идёт" if self.busy else "ожидание"}\nОшибка: {html.escape(error)}')
+            self.tg.send(chat_id, f'Версия: {BUILD}\nПоследний сбор: {date}\nПоиск: {"идёт" if self.busy else "ожидание"}\nОшибка: {html.escape(error)}')
         else:
             self.tg.send(chat_id, '<b>Команды</b>\n/find — найти новые варианты\n/themes — тематика\n/menu — режим и автопоиск\n'
                          '/players 100 — минимальный онлайн\n/rating 70 — минимальный % лайков (0 = без фильтра)\n'
@@ -460,7 +549,7 @@ class Bot:
         me = self.tg.call("getMe")
         if self.tg.call("getWebhookInfo").get("url"):
             raise SystemExit("У бота активен webhook. Используй отдельного бота или отключи webhook перед запуском.")
-        print(f'Бот: @{me["username"]}', flush=True)
+        print(f'Бот: @{me["username"]}; build={BUILD}', flush=True)
         if not self.owner:
             print(f'Открой бота в Telegram и отправь: /pair {self.pair_code}', flush=True)
         else:
@@ -503,7 +592,7 @@ def load_env():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Test live Roblox discovery without Telegram")
-    parser.add_argument("--theme", choices=THEMES, default="horror")
+    parser.add_argument("--theme", choices=THEMES, nargs="+", default=["horror"])
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_env()
@@ -514,7 +603,8 @@ def main():
         print(json.dumps({"games": len(games), "matches": len(matched), "warnings": warnings,
                           "examples": [{"name": g["name"], "players": g.get("playing"), "url": f'https://www.roblox.com/games/{g["rootPlaceId"]}'} for g in matched[:3]]}, ensure_ascii=False, indent=2))
         return
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    # Bothost provides the token from its standard Bot Token field as BOT_TOKEN.
+    token = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN", "")
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
         raise SystemExit("Заполни TELEGRAM_BOT_TOKEN в файле .env (образец: .env.example).")
     try:

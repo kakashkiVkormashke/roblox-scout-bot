@@ -2,11 +2,15 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import os
+import socket
+import urllib.error
 import time
 import unittest
 from unittest.mock import patch
 
 from bot import ApiError, Bot, DEFAULT_FILTERS, Store, Telegram, card, extract_games, matches, request_json
+from bot import main, Roblox, selected_themes
 
 
 NOW = 1_800_000_000
@@ -89,6 +93,29 @@ class FilterTests(unittest.TestCase):
         self.assertFalse(matches(game(name="Horrormania", description="", tags=[]), filters(theme="horror"), NOW))
         self.assertTrue(matches(game(name="Unrelated title"), filters(theme="horror"), NOW))
 
+    def test_multiple_themes_accept_any_selected_theme(self):
+        f = filters(theme=["horror", "racing"])
+        self.assertTrue(matches(game(name="Driving club", tags=[]), f, NOW))
+        self.assertTrue(matches(game(), f, NOW))
+        self.assertFalse(matches(game(name="Anime fighters", description="", tags=["anime"]), f, NOW))
+        self.assertEqual(selected_themes("horror"), ["horror"])
+        self.assertEqual(selected_themes(["racing", "all"]), ["all"])
+
+    def test_multiple_searches_merge_same_universe_once(self):
+        rb = Roblox()
+        def get(host, path, **params):
+            if path == "/v1/games":
+                return {"data": [game()]}
+            if "search" in path:
+                return {"items": [{"universeId": 1, "totalUpVotes": 90, "totalDownVotes": 10}]}
+            return {"items": [{"universeId": 1}]}
+        with patch.object(rb, "get", side_effect=get) as fetch:
+            rows, warnings = rb.discover(["horror", "racing"])
+        queries = [c.kwargs["searchQuery"] for c in fetch.call_args_list if "searchQuery" in c.kwargs]
+        self.assertEqual(queries, ["horror", "racing"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["tags"], ["horror", "racing"])
+
     def test_skip_advertisements_and_non_game_search_results(self):
         data = {"rows": [{"isSponsored": True, "universeId": 1},
                          {"contentGroupType": "User", "items": [{"universeId": 2}]},
@@ -155,11 +182,13 @@ class BotTests(unittest.TestCase):
             update = {"callback_query": {"id": "cb", "from": {"id": 42}, "data": "theme:anime",
                        "message": {"chat": {"id": 42, "type": "private"}}}}
             self.bot.handle(update)
+            update["callback_query"]["data"] = "themes:apply"
+            self.bot.handle(update)
             return [game()], []
         self.rb.discover.side_effect = discover
         self.bot.scan(42, manual=True)
         self.assertEqual(self.bot.jobs.get_nowait(), 42)
-        self.assertEqual(self.bot.filters()["theme"], "anime")
+        self.assertEqual(self.bot.filters()["theme"], ["anime"])
         self.assertFalse(any("Открыть в Roblox" in text for _, text, _ in self.tg.messages))
 
     def test_pause_blocks_auto_but_not_manual_search(self):
@@ -175,8 +204,69 @@ class BotTests(unittest.TestCase):
             self.bot.enqueue(42)
         self.assertEqual(self.bot.jobs.qsize(), 1)
 
+    def callback(self, action):
+        self.bot.handle({"callback_query": {"id": "cb", "from": {"id": 42}, "data": action,
+                        "message": {"message_id": 9, "chat": {"id": 42, "type": "private"}}}})
+
+    def test_multiple_choices_only_apply_when_confirmed_and_persist(self):
+        self.callback("themes")
+        self.callback("theme:horror")
+        self.callback("theme:survival")
+        self.assertEqual(self.bot.filters()["theme"], "all")
+        self.assertTrue(self.bot.jobs.empty())
+        self.callback("themes:apply")
+        self.assertEqual(self.bot.filters()["theme"], ["horror", "survival"])
+        restored = Bot(self.tg, self.store, self.rb, owner=42)
+        self.assertEqual(restored.filters()["theme"], ["horror", "survival"])
+
+    def test_cancel_and_all_selection(self):
+        self.callback("themes")
+        self.callback("theme:horror")
+        self.callback("theme:anime")
+        self.callback("theme:all")
+        self.assertEqual(self.bot.theme_draft, ["all"])
+        self.callback("theme:horror")
+        self.callback("themes:cancel")
+        self.assertEqual(self.bot.filters()["theme"], "all")
+
+    def test_empty_selection_cannot_be_applied(self):
+        self.callback("themes")
+        self.callback("theme:horror")
+        self.callback("theme:horror")
+        self.callback("themes:apply")
+        self.assertEqual(self.bot.filters()["theme"], "all")
+        self.assertTrue(self.bot.jobs.empty())
+
+    def test_delivery_retry_reuses_fresh_unsent_results(self):
+        self.store.record([game()])
+        with patch.object(self.bot.stop, "wait"):
+            self.bot.scan(42, manual=True)
+        self.rb.discover.assert_not_called()
+        self.assertEqual(self.store.candidates(filters()), [])
+
 
 class NetworkTests(unittest.TestCase):
+    def test_dns_reason_is_preserved_without_leaking_url(self):
+        error = urllib.error.URLError(socket.gaierror(-2, "secret URL"))
+        with patch("urllib.request.urlopen", side_effect=error), patch("time.sleep"):
+            with self.assertRaises(ApiError) as caught:
+                request_json("https://api.telegram.org/bot123:SECRET/getMe")
+        self.assertIn("DNS", str(caught.exception))
+        self.assertNotIn("SECRET", str(caught.exception))
+        self.assertNotIn("secret URL", str(caught.exception))
+
+    def test_bothost_token_fallback_and_explicit_priority(self):
+        for explicit, expected in [("", "123:HOST_TEST"), ("456:EXPLICIT_TEST", "456:EXPLICIT_TEST")]:
+            with tempfile.TemporaryDirectory() as folder, \
+                 patch.dict(os.environ, {"BOT_TOKEN": "123:HOST_TEST", "TELEGRAM_BOT_TOKEN": explicit,
+                                         "DATA_DIR": folder}, clear=True), \
+                 patch("sys.argv", ["bot.py"]), patch("bot.load_env"), \
+                 patch("bot.signal.signal"), patch("bot.Store"), \
+                 patch("bot.Telegram") as telegram, patch("bot.Bot") as runner:
+                main()
+                telegram.assert_called_once_with(expected)
+                runner.return_value.run.assert_called_once()
+
     def test_api_error_does_not_expose_token_in_url(self):
         with patch("urllib.request.urlopen", side_effect=OSError("secret token")), patch("time.sleep"):
             with self.assertRaises(ApiError) as error:
