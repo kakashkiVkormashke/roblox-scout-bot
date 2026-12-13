@@ -26,7 +26,9 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("scout")
-BUILD = "scout-multitheme-20261213"
+BUILD = "scout-popular-new-20261213"
+FILTER_PROFILE = "popular-new-v1"
+MIN_RATING_VOTES = 50
 THEMES = {
     "all": ("Все темы", []),
     "horror": ("Хорроры", ["horror", "scary", "backrooms", "хоррор"]),
@@ -258,14 +260,14 @@ class Store:
             self.db.execute("DELETE FROM sent")
 
 
-DEFAULT_FILTERS = {"theme": "all", "mode": "new", "min_players": 100,
-                   "min_rating": 70, "max_age_days": 90, "min_growth": 25}
+DEFAULT_FILTERS = {"theme": "all", "mode": "new", "min_players": 500,
+                   "min_rating": 80, "max_age_days": 365, "min_growth": 25}
 
 
 def matches(game, filters, now):
     if game.get("playing", 0) < filters["min_players"]:
         return False
-    if filters["min_rating"] and (game.get("rating") is None or game["rating"] < filters["min_rating"] or game.get("votes", 0) < 10):
+    if filters["min_rating"] and (game.get("rating") is None or game["rating"] < filters["min_rating"] or game.get("votes", 0) < MIN_RATING_VOTES):
         return False
     themes = selected_themes(filters["theme"])
     haystack = " ".join(str(game.get(k, "")) for k in ("name", "description", "genre", "genre_l1", "genre_l2")).casefold()
@@ -294,7 +296,7 @@ def card(game):
         growth = f'Онлайн: {game["growth"]:+.0f}% за {game["growth_hours"]:.1f} ч по замерам бота'
     description = re.sub(r"\s+", " ", game.get("description", "")).strip()[:350]
     return (f'<b>{html.escape(game["name"][:160])}</b>\n'
-            f'🎮 Онлайн: {game.get("playing", 0):,} · 👍 {rating}\n'
+            f'🎮 Онлайн: {game.get("playing", 0):,} · 👍 {rating} ({game.get("votes", 0)} голосов)\n'
             f'🏷 {genre} · Создана: {created}\n'
             f'📈 {growth}\n\n{html.escape(description)}\n\n'
             f'<a href="https://www.roblox.com/games/{int(game["rootPlaceId"])}">▶ Открыть в Roblox</a>')
@@ -332,6 +334,15 @@ class Bot:
         self.busy = False
         self.scan_lock = threading.Lock()
         self.theme_draft = None
+        # Apply the requested new profile to existing installations once, keeping
+        # themes, owner, sent history and measured statistics intact. Subsequent
+        # restarts must not undo the owner's changes made through commands.
+        if store.get("filter_profile") != FILTER_PROFILE:
+            saved = dict(DEFAULT_FILTERS, **store.get("filters", {}))
+            for key in ("mode", "min_players", "min_rating", "max_age_days"):
+                saved[key] = DEFAULT_FILTERS[key]
+            store.set("filters", saved)
+            store.set("filter_profile", FILTER_PROFILE)
         if owner:
             store.set("owner", self.owner)
 
@@ -344,6 +355,7 @@ class Bot:
         enabled = self.store.get("enabled", True)
         self.tg.send(chat, f'<b>Roblox Scout</b>\nТемы: {theme_label(f["theme"])}\n'
                      f'Режим: {mode}\nОт {f["min_players"]} игроков, рейтинг от {f["min_rating"]}%\n'
+                     f'Новинки: до {f["max_age_days"]} дней; минимум {MIN_RATING_VOTES} голосов при фильтре рейтинга.\n'
                      f'Автопоиск: {"включён" if enabled else "пауза"}, каждые {self.interval // 60} мин.\n'
                      'Новинки — по дате создания проекта, подборка — все подходящие игры.\n'
                      'Настройки: /help', [
@@ -541,8 +553,8 @@ class Bot:
             self.tg.send(chat_id, f'Версия: {BUILD}\nПоследний сбор: {date}\nПоиск: {"идёт" if self.busy else "ожидание"}\nОшибка: {html.escape(error)}')
         else:
             self.tg.send(chat_id, '<b>Команды</b>\n/find — найти новые варианты\n/themes — тематика\n/menu — режим и автопоиск\n'
-                         '/players 100 — минимальный онлайн\n/rating 70 — минимальный % лайков (0 = без фильтра)\n'
-                         '/age 90 — возраст проекта в днях для режима «Новинки»\n/growth 25 — минимальный рост в %\n'
+                         '/players 500 — минимальный онлайн\n/rating 80 — минимальный % лайков (0 = без фильтра)\n'
+                         '/age 365 — возраст проекта в днях для режима «Новинки»\n/growth 25 — минимальный рост в %\n'
                          '/pause — отключить рассылку\n/resume — включить\n/status — состояние\n/reset — повторно разрешить ранее отправленные игры')
 
     def run(self):
@@ -601,7 +613,9 @@ def main():
         filters = dict(DEFAULT_FILTERS, theme=args.theme)
         matched = [g for g in games if matches(g, filters, time.time())]
         print(json.dumps({"games": len(games), "matches": len(matched), "warnings": warnings,
-                          "examples": [{"name": g["name"], "players": g.get("playing"), "url": f'https://www.roblox.com/games/{g["rootPlaceId"]}'} for g in matched[:3]]}, ensure_ascii=False, indent=2))
+                          "examples": [{"name": g["name"], "players": g.get("playing"),
+                                        "created": g.get("created"), "rating": g.get("rating"), "votes": g.get("votes"),
+                                        "url": f'https://www.roblox.com/games/{g["rootPlaceId"]}'} for g in matched[:3]]}, ensure_ascii=False, indent=2))
         return
     # Bothost provides the token from its standard Bot Token field as BOT_TOKEN.
     token = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN", "")

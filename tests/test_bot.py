@@ -18,7 +18,7 @@ NOW = 1_800_000_000
 
 def game(uid=1, **fields):
     result = dict(id=uid, rootPlaceId=uid * 10, name="Forest horror", description="Play together",
-                  playing=200, rating=85, votes=100, created="2027-01-01T00:00:00Z", tags=["horror"])
+                  playing=1200, rating=85, votes=100, created="2027-01-01T00:00:00Z", tags=["horror"])
     result.update(fields)
     return result
 
@@ -60,7 +60,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.candidates(filters(), NOW)), 1)
 
     def test_growth_requires_history_then_uses_measured_interval(self):
-        growth = dict(filters(), mode="growth")
+        growth = dict(filters(min_players=100), mode="growth")
         self.store.record([game(playing=100)], NOW - 3600)
         self.assertEqual(self.store.candidates(growth, NOW - 3600), [])
         self.store.record([game(playing=160)], NOW)
@@ -83,8 +83,17 @@ class FilterTests(unittest.TestCase):
             created = datetime.fromtimestamp(NOW - days * 86400, timezone.utc).isoformat()
             self.assertEqual(matches(game(created=created), f, NOW), expected)
 
+    def test_popular_new_profile_enforces_year_online_rating_and_votes(self):
+        from datetime import datetime, timezone
+        def date(days):
+            return datetime.fromtimestamp(NOW - days * 86400, timezone.utc).isoformat()
+        good = game(playing=500, rating=80, votes=50, created=date(365))
+        self.assertTrue(matches(good, DEFAULT_FILTERS, NOW))
+        for field in [dict(created=date(366)), dict(playing=499), dict(rating=79.9), dict(votes=49)]:
+            self.assertFalse(matches(dict(good, **field), DEFAULT_FILTERS, NOW))
+
     def test_low_votes_unknown_rating_and_low_online(self):
-        for fields in [dict(votes=9), dict(rating=None), dict(playing=99)]:
+        for fields in [dict(votes=49), dict(rating=None), dict(rating=79), dict(playing=499)]:
             self.assertFalse(matches(game(**fields), filters(), NOW))
         self.assertTrue(matches(game(rating=None, votes=0), filters(min_rating=0), NOW))
 
@@ -143,6 +152,20 @@ class BotTests(unittest.TestCase):
 
     def message(self, text, sender=42, kind="private"):
         return {"message": {"from": {"id": sender}, "chat": {"id": sender, "type": kind}, "text": text}}
+
+    def test_existing_profile_is_upgraded_once_without_losing_themes_or_history(self):
+        self.store.set("filter_profile", None)
+        self.store.set("filters", filters(theme=["horror", "survival"], min_players=100, max_age_days=90))
+        self.store.mark_sent(7)
+        upgraded = Bot(self.tg, self.store, self.rb, owner=42)
+        saved = upgraded.filters()
+        self.assertEqual(saved["theme"], ["horror", "survival"])
+        self.assertEqual((saved["mode"], saved["max_age_days"], saved["min_players"], saved["min_rating"]),
+                         ("new", 365, 500, 80))
+        self.assertEqual(self.store.db.execute("SELECT id FROM sent").fetchone()[0], 7)
+        self.store.set("filters", dict(saved, min_players=750))
+        restarted = Bot(self.tg, self.store, self.rb, owner=42)
+        self.assertEqual(restarted.filters()["min_players"], 750)
 
     def test_only_owner_in_private_chat_can_change_settings(self):
         self.bot.handle(self.message("/pause", sender=99))
